@@ -287,6 +287,13 @@ class ADTPulseAlarm(ADTPulseEntity, AlarmControlPanelEntity):
         """
         logger.debug("%s: Setting Alarm to %s", ADTPULSE_DOMAIN, action)
         if self.alarm_state == ACTION_RESULT_STATE.get(action, action):
+            # The panel is always available, so ask what the other entities use
+            if action != AlarmControlPanelState.DISARMED and not super().available:
+                raise HomeAssistantError(
+                    f"Cannot set alarm to {action}: it last showed as "
+                    f"{self.alarm_state}, but Pulse or its gateway is offline, "
+                    "so that may be out of date"
+                )
             logger.warning("Attempting to set alarm to same state, ignoring")
             return False
         if action != AlarmControlPanelState.DISARMED:

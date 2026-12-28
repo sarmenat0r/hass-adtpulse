@@ -46,6 +46,7 @@ def _alarm(
         setattr(site, name, AsyncMock(return_value=None))
     coordinator = MagicMock()
     coordinator.adtpulse.site = site
+    coordinator.last_exception = None
     coordinator.alarm_type = None
     coordinator.config_entry.options = {}
     entity = ADTPulseAlarm(coordinator, site)
@@ -363,6 +364,22 @@ async def test_arming_to_the_current_mode_is_ignored(hass):
     assert events == []
 
 
+@pytest.mark.parametrize("gateway_online", [True, False])
+async def test_arming_to_a_mode_that_may_be_out_of_date_fails(hass, gateway_online):
+    """Without a good connection, the mode last seen may no longer be right."""
+    entity, site = _alarm(zone_open=False)
+    site.alarm_control_panel.status = ADT_ALARM_AWAY
+    site.gateway.is_online = gateway_online
+    if gateway_online:
+        entity.coordinator.last_exception = RuntimeError("no connection")
+    events = _capture_failures(hass, entity)
+    with pytest.raises(HomeAssistantError, match="may be out of date"):
+        await entity.async_alarm_arm_away()
+    await hass.async_block_till_done()
+    site.async_arm_away.assert_not_called()
+    assert len(events) == 1
+
+
 async def test_mode_change_is_refused_by_default(hass):
     """Without the option, an armed alarm isn't disarmed to change its mode."""
     entity, site = _alarm(zone_open=False)
@@ -442,5 +459,16 @@ async def test_mode_change_gives_up_if_never_disarmed(hass):
     ):
         await entity.async_alarm_arm_away()
     site.async_arm_away.assert_not_called()
+    await hass.async_block_till_done()
+    assert len(events) == 1
+
+
+async def test_mode_that_may_be_out_of_date_is_not_disarmed(hass):
+    """Asking again for a mode last seen before an outage never disarms."""
+    entity, site, events = _mode_change_alarm(hass)
+    entity.coordinator.last_exception = RuntimeError("no connection")
+    with pytest.raises(HomeAssistantError, match="may be out of date"):
+        await entity.async_alarm_arm_home()
+    site.async_disarm.assert_not_called()
     await hass.async_block_till_done()
     assert len(events) == 1
