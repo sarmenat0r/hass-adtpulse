@@ -1,7 +1,7 @@
 """Tests for the ADT Pulse alarm control panel."""
 
 from datetime import timedelta
-from unittest.mock import AsyncMock, MagicMock
+from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
 from homeassistant.util.dt import utcnow
@@ -11,6 +11,7 @@ from pyadtpulse.alarm_panel import (
     ADT_ALARM_AWAY,
     ADT_ALARM_HOME,
     ADT_ALARM_ARMING,
+    ADT_ALARM_DISARMING,
 )
 from homeassistant.exceptions import HomeAssistantError
 from homeassistant.components.alarm_control_panel import AlarmControlPanelState
@@ -19,6 +20,7 @@ from pytest_homeassistant_custom_component.common import (
     async_fire_time_changed,
 )
 
+from custom_components.adtpulse.const import CONF_DISARM_TO_CHANGE_MODE
 from custom_components.adtpulse.alarm_control_panel import (
     ARM_ERROR_MESSAGE,
     ACTION_CONFIRM_TIMEOUT,
@@ -44,6 +46,8 @@ def _alarm(
         setattr(site, name, AsyncMock(return_value=None))
     coordinator = MagicMock()
     coordinator.adtpulse.site = site
+    coordinator.alarm_type = None
+    coordinator.config_entry.options = {}
     entity = ADTPulseAlarm(coordinator, site)
     entity.async_write_ha_state = MagicMock()
     return entity, site
@@ -294,3 +298,149 @@ async def test_new_action_replaces_pending_check(hass):
     _report(entity, site, ADT_ALARM_OFF)
     await _time_passes(hass)
     assert events == []
+
+
+@pytest.mark.parametrize(
+    ("status", "alarm_type"),
+    [(ADT_ALARM_AWAY, "BURGLARY ALARM"), (ADT_ALARM_OFF, "Uncleared Alarm")],
+)
+def test_alarm_is_triggered_until_cleared(status, alarm_type):
+    """An alarm shows as triggered while it sounds, and until it is cleared."""
+    entity, site = _alarm(zone_open=False)
+    site.alarm_control_panel.status = status
+    site.alarm_control_panel.last_update = 0
+    entity.coordinator.alarm_type = alarm_type
+    assert entity.alarm_state is AlarmControlPanelState.TRIGGERED
+    assert entity.extra_state_attributes["alarm_type"] == alarm_type
+    entity.coordinator.alarm_type = None
+    assert entity.alarm_state is not AlarmControlPanelState.TRIGGERED
+
+
+async def test_uncleared_alarm_can_be_cleared(hass):
+    """Disarming an already disarmed panel is sent to ADT if it has an alarm."""
+    entity, site = _alarm(zone_open=False)
+    entity.coordinator.alarm_type = "Uncleared Alarm"
+    _capture_failures(hass, entity)
+    site.async_disarm = AsyncMock(return_value=None)
+    await entity.async_alarm_disarm()
+    entity._stop_confirm()
+    site.async_disarm.assert_awaited_once_with()
+
+
+async def test_uncleared_alarm_explains_why_arming_is_refused(hass):
+    """Arming with an uncleared alarm says how to clear it."""
+    entity, site = _alarm(zone_open=False)
+    entity.coordinator.alarm_type = "Uncleared Alarm"
+    _capture_failures(hass, entity)
+    with pytest.raises(HomeAssistantError, match="shows Uncleared Alarm; disarm it"):
+        await entity.async_alarm_arm_away()
+    site.async_arm_away.assert_not_called()
+
+
+async def test_alarm_left_uncleared_after_disarm_is_reported(hass):
+    """Disarming that leaves the alarm uncleared says to disarm again."""
+    entity, site = _alarm(zone_open=False)
+    site.alarm_control_panel.status = ADT_ALARM_AWAY
+    entity.coordinator.alarm_type = "BURGLARY ALARM"
+    site.async_disarm = AsyncMock(return_value=None)
+    events = _capture_failures(hass, entity)
+    await entity.async_alarm_disarm()
+    entity.coordinator.alarm_type = "Uncleared Alarm"
+    _report(entity, site, ADT_ALARM_OFF)
+    await _time_passes(hass)
+    assert len(events) == 1
+    assert "disarm it again to clear it" in events[0].data["message"]
+
+
+async def test_arming_to_the_current_mode_is_ignored(hass):
+    """Asking for the mode the alarm is already in isn't a failure."""
+    entity, site = _alarm(zone_open=False)
+    site.alarm_control_panel.status = ADT_ALARM_AWAY
+    events = _capture_failures(hass, entity)
+    await entity.async_alarm_arm_away()
+    await hass.async_block_till_done()
+    site.async_arm_away.assert_not_called()
+    assert events == []
+
+
+async def test_mode_change_is_refused_by_default(hass):
+    """Without the option, an armed alarm isn't disarmed to change its mode."""
+    entity, site = _alarm(zone_open=False)
+    site.alarm_control_panel.status = ADT_ALARM_HOME
+    site.async_disarm = AsyncMock(return_value=None)
+    _capture_failures(hass, entity)
+    with pytest.raises(HomeAssistantError, match="currently set to armed_home"):
+        await entity.async_alarm_arm_away()
+    site.async_disarm.assert_not_called()
+
+
+def _mode_change_alarm(hass, zone_open: bool = False):
+    """Return an alarm armed home, with the mode change option on."""
+    entity, site = _alarm(zone_open=zone_open)
+    entity.coordinator.config_entry.options = {CONF_DISARM_TO_CHANGE_MODE: True}
+    panel = site.alarm_control_panel
+    panel.status = ADT_ALARM_HOME
+
+    async def disarm():
+        panel.status = ADT_ALARM_DISARMING
+
+    site.async_disarm = AsyncMock(side_effect=disarm)
+    return entity, site, _capture_failures(hass, entity)
+
+
+async def test_mode_change_disarms_then_arms(hass):
+    """With the option, the alarm arms once Pulse reports it disarmed."""
+    entity, site, events = _mode_change_alarm(hass)
+    seen = []
+
+    async def pulse_reports_disarmed(_delay):
+        site.async_arm_away.assert_not_called()
+        seen.append(entity.alarm_state)
+        site.alarm_control_panel.status = ADT_ALARM_OFF
+
+    with patch(
+        "custom_components.adtpulse.alarm_control_panel.sleep", pulse_reports_disarmed
+    ):
+        await entity.async_alarm_arm_away()
+    entity._stop_confirm()
+    assert seen == [AlarmControlPanelState.ARMING]
+    site.async_disarm.assert_awaited_once_with()
+    site.async_arm_away.assert_awaited_once_with()
+    assert events == []
+
+
+async def test_mode_change_with_open_zone_stays_armed(hass):
+    """An open zone refuses a mode change before anything is disarmed."""
+    entity, site, _ = _mode_change_alarm(hass, zone_open=True)
+    with pytest.raises(HomeAssistantError, match="opened/tripped zone"):
+        await entity.async_alarm_arm_away()
+    site.async_disarm.assert_not_called()
+
+
+async def test_mode_change_that_fails_says_the_alarm_was_disarmed(hass):
+    """If arming fails after the disarm, the error says it was disarmed."""
+    entity, site, events = _mode_change_alarm(hass)
+    site.async_disarm = AsyncMock(
+        side_effect=lambda: setattr(site.alarm_control_panel, "status", ADT_ALARM_OFF)
+    )
+    site.async_arm_away.side_effect = PulseArmError("Panel is busy")
+    with pytest.raises(HomeAssistantError, match="was disarmed to change it"):
+        await entity.async_alarm_arm_away()
+    await hass.async_block_till_done()
+    assert "Panel is busy" in events[0].data["message"]
+
+
+async def test_mode_change_gives_up_if_never_disarmed(hass):
+    """A disarm Pulse never reports ends the mode change without arming."""
+    entity, site, events = _mode_change_alarm(hass)
+    with (
+        patch(
+            "custom_components.adtpulse.alarm_control_panel.MODE_CHANGE_DISARM_TIMEOUT",
+            0,
+        ),
+        pytest.raises(HomeAssistantError, match="did not report it as disarmed"),
+    ):
+        await entity.async_alarm_arm_away()
+    site.async_arm_away.assert_not_called()
+    await hass.async_block_till_done()
+    assert len(events) == 1

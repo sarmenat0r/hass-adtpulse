@@ -45,7 +45,11 @@
         "data": {
           "scan_interval": "Background Polling Interval (in seconds)",
           "relogin_interval": "Pulse re-login Interval (in minutes)",
-          "keepalive_interval": "Pulse keepalive Interval (in minutes, must be greater than relogin interval)"
+          "keepalive_interval": "Pulse keepalive Interval (in minutes, must be greater than relogin interval)",
+          "disarm_to_change_mode": "Disarm first when changing between armed modes"
+        },
+        "data_description": {
+          "disarm_to_change_mode": "ADT can't go straight from one armed mode to another. If this is on, asking for a different armed mode disarms the alarm and then arms it again. If the second step fails, the alarm stays disarmed."
         }
       }
     },
@@ -62,10 +66,6 @@
     "force_away": {
       "name": "Alarm Force Away",
       "description": "Force arm Pulse in away mode.  This is the same as arming custom bypass"
-    },
-    "quick_relogin": {
-      "name": "Relogin to Pulse",
-      "description": "Performs a re-login to Pulse"
     }
   }
 }

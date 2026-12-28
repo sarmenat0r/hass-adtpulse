@@ -29,6 +29,14 @@ This platform supports the following services:
 * `alarm_arm_custom_bypass`
 
 
+### Alarms
+
+While Pulse shows an alarm, the alarm panel is `triggered`, and its `alarm_type` attribute has Pulse's text for it, such as `BURGLARY ALARM` or `FIRE ALARM`. After the panel is disarmed, Pulse shows `Uncleared Alarm` and the panel stays `triggered` until it is disarmed once more.
+
+A silent panic alarm is left out on purpose, so that it doesn't appear on screens in the house. If Pulse loses contact with the panel, the last known alarm keeps showing.
+
+This reads the ADT Pulse website, so it can be late or missing. Don't rely on it in place of ADT's own monitoring and alerts.
+
 ### Failed arming
 
 When an arm or disarm action fails, Home Assistant shows the error to whoever called it. Some callers, such as HomeKit or Siri, can't display it, so the integration also fires an `adtpulse_alarm_action_failed` event. It also fires when ADT accepts a command but the alarm hasn't reached the requested state 5 minutes later:
@@ -90,12 +98,15 @@ This integration supports the following options:
 * `poll interval`: How often to poll ADT Pulse for updates (in seconds) - default 0.75
 * `keepalive interval`: How often to keep the connection alive (in minutes) - default 5
 * `relogin interval`: How often to re-authenticate with ADT Pulse (in minutes) - default 120
+* `disarm first when changing between armed modes`: Disarm and then arm again when a different armed mode is asked for, such as home to away - default off
 
 `poll interval` will determine how quickly Home Assistant will receive updates from ADT Pulse.  The Pulse website does this in the background multiple times per second, so setting the poll interval less than a second should be fine.  Of course, this will generate more network traffic from your Home Assistant instance to the internet.
 
 `keepalive interval` will determine how often a background call to ADT pulse to keep the connection alive will be made.  This is performed by the ADT site to automatically log out after a set time period if the user is inactive.  The default of 5 minutes should be fine, but it can be increased if needed, probably to no more than 10 minutes.  The minimum value is 1 minute, the maximum is 15 minutes.
 
 `relogin interval` will determine how often a background call to ADT pulse will be made to re-authenticate with ADT Pulse.  The ADT servers stop responding automatically after a set time period, even if the user is still active.  This attempts to work around this issue.  The default of 120 minutes should be fine, but it can be changed if needed, probably to no more than 180 minutes. The minimum value is 20 minutes.  Frequently re-authenticating with ADT Pulse more than the default is probably not a good idea, but hasn't been tested.
+
+`disarm first when changing between armed modes` is for callers such as HomeKit, which offer every mode at any time. ADT can't go straight from one armed mode to another, so without this option such a request fails and the alarm stays as it was. With it, an open zone still refuses the change before anything is disarmed, but if arming fails after the disarm, the alarm stays disarmed and `adtpulse_alarm_action_failed` says so.
 
 ## Devices
 

@@ -1,7 +1,9 @@
 """Support for ADT Pulse alarm control panels."""
 
 import logging
+from time import monotonic
 from typing import Any
+from asyncio import sleep
 from datetime import datetime
 from functools import partial
 from collections.abc import Callable, Coroutine
@@ -32,7 +34,7 @@ from homeassistant.components.alarm_control_panel import (
     AlarmControlPanelEntityFeature,
 )
 
-from .const import ADTPULSE_DOMAIN
+from .const import ADTPULSE_DOMAIN, CONF_DISARM_TO_CHANGE_MODE
 from .utils import (
     via_gateway,
     blocking_zones,
@@ -55,11 +57,21 @@ ALARM_MAP = {
 }
 
 
+ARMED_STATES = (
+    AlarmControlPanelState.ARMED_AWAY,
+    AlarmControlPanelState.ARMED_HOME,
+    AlarmControlPanelState.ARMED_NIGHT,
+)
+
 FORCE_ARM = "force arm"
 ALARM_ACTION_FAILED_EVENT = f"{ADTPULSE_DOMAIN}_alarm_action_failed"
 # How long Pulse gets to report the requested state after accepting a command.
 # Arming waits out the panel's exit delay first.
 ACTION_CONFIRM_TIMEOUT = 300
+# How long Pulse gets to report disarmed, and how often to look, when the alarm
+# is disarmed only to arm it in another mode.
+MODE_CHANGE_DISARM_TIMEOUT = 30
+MODE_CHANGE_CHECK_INTERVAL = 0.5
 # The state each action should end in, where that isn't the action itself.
 ACTION_RESULT_STATE = {
     AlarmControlPanelState.ARMED_CUSTOM_BYPASS: AlarmControlPanelState.ARMED_AWAY,
@@ -121,6 +133,17 @@ class ADTPulseAlarm(ADTPulseEntity, AlarmControlPanelEntity):
         """Return the current alarm state."""
         if self._assumed_state is not None:
             return self._assumed_state
+        return self._reported_state
+
+    @property
+    def _reported_state(self) -> AlarmControlPanelState | None:
+        """Return the state Pulse reports, ignoring any assumed state.
+
+        An alarm that is over but not cleared still counts as triggered, as it
+        does on the panel, until it is disarmed again.
+        """
+        if self.coordinator.alarm_type is not None:
+            return AlarmControlPanelState.TRIGGERED
         return ALARM_MAP.get(self._alarm.status)
 
     @property
@@ -206,7 +229,7 @@ class ADTPulseAlarm(ADTPulseEntity, AlarmControlPanelEntity):
         expected = self._confirm_state
         self._cancel_confirm = None
         self._confirm_state = None
-        actual = ALARM_MAP.get(self._alarm.status)
+        actual = self._reported_state
         if actual == expected:
             return
         logger.warning(
@@ -215,12 +238,20 @@ class ADTPulseAlarm(ADTPulseEntity, AlarmControlPanelEntity):
             ACTION_CONFIRM_TIMEOUT,
             expected,
         )
-        self._fire_action_failed(
-            action,
-            force,
-            f"Pulse accepted the command, but the alarm is {actual} "
-            f"{ACTION_CONFIRM_TIMEOUT} seconds later instead of {expected}",
-        )
+        if (
+            action == AlarmControlPanelState.DISARMED
+            and self._alarm.status == ADT_ALARM_OFF
+        ):
+            message = (
+                f"The alarm is disarmed but still shows {self.coordinator.alarm_type}; "
+                "disarm it again to clear it"
+            )
+        else:
+            message = (
+                f"Pulse accepted the command, but the alarm is {actual} "
+                f"{ACTION_CONFIRM_TIMEOUT} seconds later instead of {expected}"
+            )
+        self._fire_action_failed(action, force, message)
 
     @callback
     def _stop_confirm(self) -> None:
@@ -255,11 +286,15 @@ class ADTPulseAlarm(ADTPulseEntity, AlarmControlPanelEntity):
                 refused the command.
         """
         logger.debug("%s: Setting Alarm to %s", ADTPULSE_DOMAIN, action)
-        if action != AlarmControlPanelState.DISARMED:
-            self._check_if_system_armable(action, force)
-        if self.alarm_state == action:
+        if self.alarm_state == ACTION_RESULT_STATE.get(action, action):
             logger.warning("Attempting to set alarm to same state, ignoring")
             return False
+        if action != AlarmControlPanelState.DISARMED:
+            self._check_if_system_armable(action, force)
+            if self.alarm_state in ARMED_STATES:
+                arm_disarm_func = partial(
+                    self._disarm_then_arm, arm_disarm_func, action
+                )
         if not self._gateway.is_online:
             self._assumed_state = action
         elif action == AlarmControlPanelState.DISARMED:
@@ -284,6 +319,33 @@ class ADTPulseAlarm(ADTPulseEntity, AlarmControlPanelEntity):
             self.async_write_ha_state()
         return True
 
+    async def _disarm_then_arm(
+        self,
+        arm_func: Callable[[], Coroutine[Any, Any, None]],
+        action: AlarmControlPanelState,
+    ) -> None:
+        """Disarm, wait for Pulse to report it, then call arm_func.
+
+        ADT can't go straight from one armed mode to another.
+
+        Raises:
+            HomeAssistantError: the alarm was disarmed but not armed again.
+        """
+        await self._site.async_disarm()
+        try:
+            deadline = monotonic() + MODE_CHANGE_DISARM_TIMEOUT
+            while self._reported_state != AlarmControlPanelState.DISARMED:
+                if monotonic() >= deadline:
+                    raise HomeAssistantError("Pulse did not report it as disarmed")
+                await sleep(MODE_CHANGE_CHECK_INTERVAL)
+            await arm_func()
+        except Exception as err:
+            logger.warning("Disarmed to change to %s, but arming failed", action)
+            raise HomeAssistantError(
+                f"The alarm was disarmed to change it to {action}, but could not be "
+                f"armed again: {str(err) or type(err).__name__}. Check the alarm"
+            ) from err
+
     async def async_alarm_disarm(self, code: str | None = None) -> None:
         """Send disarm command."""
         await self._perform_alarm_action(
@@ -293,7 +355,18 @@ class ADTPulseAlarm(ADTPulseEntity, AlarmControlPanelEntity):
 
     def _check_if_system_armable(self, new_state: str, force: bool) -> None:
         """Checks if we can arm the system, raises exceptions if not."""
-        if self.alarm_state != AlarmControlPanelState.DISARMED:
+        if self.alarm_state == AlarmControlPanelState.TRIGGERED:
+            raise HomeAssistantError(
+                f"Cannot set alarm to {new_state} because it shows "
+                f"{self.coordinator.alarm_type}; disarm it to clear that first"
+            )
+        can_change_mode = (
+            self.alarm_state in ARMED_STATES
+            and self.coordinator.config_entry.options.get(
+                CONF_DISARM_TO_CHANGE_MODE, False
+            )
+        )
+        if self.alarm_state != AlarmControlPanelState.DISARMED and not can_change_mode:
             raise HomeAssistantError(
                 f"Cannot set alarm to {new_state} "
                 f"because currently set to {self.alarm_state}"
@@ -351,6 +424,7 @@ class ADTPulseAlarm(ADTPulseEntity, AlarmControlPanelEntity):
                 datetime.fromtimestamp(self._alarm.last_update)
             ),
             "alarm_state": self._alarm.status,
+            "alarm_type": self.coordinator.alarm_type,
         }
 
     @property
@@ -392,7 +466,7 @@ class ADTPulseAlarm(ADTPulseEntity, AlarmControlPanelEntity):
         # isn't a failure of the command
         if (
             self._confirm_state is not None
-            and ALARM_MAP.get(self._alarm.status) == self._confirm_state
+            and self._reported_state == self._confirm_state
         ):
             self._stop_confirm()
         self.async_write_ha_state()

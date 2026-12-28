@@ -40,6 +40,7 @@ from .const import (
     CONF_FINGERPRINT,
     CONF_RELOGIN_INTERVAL,
     CONF_KEEPALIVE_INTERVAL,
+    CONF_DISARM_TO_CHANGE_MODE,
 )
 from .fingerprint import generate_fingerprint
 
@@ -294,6 +295,10 @@ class PulseOptionsFlowHandler(OptionsFlowWithConfigEntry):
                         CONF_KEEPALIVE_INTERVAL, ADT_DEFAULT_KEEPALIVE_INTERVAL
                     ),
                 ): cv.positive_int,
+                vol.Optional(
+                    CONF_DISARM_TO_CHANGE_MODE,
+                    default=original_input.get(CONF_DISARM_TO_CHANGE_MODE, False),
+                ): cv.boolean,
             }
         )
         return OPTIONS_SCHEMA
